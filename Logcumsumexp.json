@@ -15,20 +15,6 @@
           "float16"
         ],
         "param_type": "required"
-      },
-      {
-        "name": "dim",
-        "param_type": "required",
-        "format": [
-          "ND",
-          "ND",
-          "ND"
-        ],
-        "type": [
-          "int32",
-          "int32",
-          "int32"
-        ]
       }
 
     ],
@@ -46,6 +32,13 @@
           "float16"
         ],
         "param_type": "required"
+      }
+    ],
+    "attr": [
+      {
+        "name": "dim",
+        "param_type": "required",
+        "type": "int"
       }
     ]
   }
