@@ -1,4 +1,5 @@
 #include "kernel_operator.h"
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 
@@ -52,7 +53,6 @@ public:
     this->loopCount = loopCount;
 
     this->circulate = interval > 0 ? interval / tileDataMaxNum : 0;
-    this->SingleData = tileDataMaxNum;
     if (tileDataMaxNum != 0) {
       this->lastHoleData = interval % tileDataMaxNum;
     } else {
@@ -61,11 +61,12 @@ public:
     }
     pipe.InitBuffer(inQueueX, BUFFER_NUM, tileDataMaxNum * sizeof(DTYPE_INPUT));
     pipe.InitBuffer(outQueueY, BUFFER_NUM, tileDataMaxNum * sizeof(DTYPE_OUT));
-    pipe.InitBuffer(QueueTemp, tileDataMaxNum * sizeof(DTYPE_INPUT));
     if constexpr (std::is_same_v<T, bfloat16_t>){
       pipe.InitBuffer(tmpX, tileDataMaxNum * sizeof(float));
       pipe.InitBuffer(tmpY, tileDataMaxNum * sizeof(float));
       pipe.InitBuffer(QueueTemp, tileDataMaxNum * sizeof(float));
+    }else{
+      pipe.InitBuffer(QueueTemp, tileDataMaxNum * sizeof(DTYPE_INPUT));
     }
   }
 
@@ -74,51 +75,132 @@ public:
 
     LocalTensor<K> temp1 = QueueTemp.Get<K>();
 
-    int32_t maxLength = 3;
+    int32_t maxLength = tileDataMaxNum/intervalPad;
+    if (maxLength < 1)
+      maxLength = 1;
+    if (interval<=tileDataMaxNum)
     for (int32_t z = 0; z < loopCount; z++) {
-      this->SingleData = this->tileDataMaxNum;
 
       for (int32_t i = 0; i < cycles; i += maxLength) {
         int32_t length = cycles-i>maxLength?maxLength:cycles-i;
-        CopyIn(z, i, 0, length);
-        Compute(z, i, 0, length, temp1);
-        CopyOut(z, i, 0, length);
+        CopyIn(z, i, length);
+        Compute(z, i, length, temp1);
+        CopyOut(z, i, length);
       }
     }
+    else
+    for (int32_t z = 0; z < loopCount; z++) {
+
+      for (int32_t jBlock = 0; jBlock < interval; jBlock += tileDataMaxNum){
+        int32_t blockLength = interval-jBlock >tileDataMaxNum?tileDataMaxNum:interval-jBlock;
+        for (int32_t i = 0; i < cycles; i += 1) {
+          CopyInBlock(z, i, jBlock, blockLength);
+          ComputeBlock(z, i, jBlock, blockLength, temp1);
+          CopyOutBlock(z, i, jBlock, blockLength);
+        }
+      }
+    }
+
   }
 
 private:
-
-  __aicore__ inline void CopyIn(int32_t z, int32_t i, int32_t j, int32_t length) {
+  __aicore__ inline void CopyInBlock(int32_t z, int32_t i, int32_t jBlock, int32_t blockLength) {
     LocalTensor<DTYPE_INPUT> xLocal = inQueueX.AllocTensor<DTYPE_INPUT>();
-
-    if (true){
+    if constexpr (true){
       AscendC::DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
-      AscendC::DataCopyExtParams copyParams{static_cast<uint16_t>(length), static_cast<uint32_t>(this->interval*sizeof(DTYPE_INPUT)), 0, 0, 0};
-      DataCopyPad(xLocal, xGm[z * cycles * interval + i * interval + j * this->tileDataMaxNum], copyParams, padParams);
+      AscendC::DataCopyExtParams copyParams{1, static_cast<uint32_t>(blockLength*sizeof(DTYPE_INPUT)), 0, 0, 0};
+      DataCopyPad(xLocal, xGm[z * cycles * interval + i * interval + jBlock], copyParams, padParams);
     }else{
       DataCopy(
         xLocal,
-        xGm[z * cycles * interval + i * interval + j * this->tileDataMaxNum],
+        xGm[z * cycles * interval + i * interval + jBlock],
+        blockLength);
+    }
+    inQueueX.EnQue(xLocal);
+  }
+
+  __aicore__ inline void CopyOutBlock(int32_t z, int32_t i, int32_t jBlock, int32_t blockLength) {
+    LocalTensor<DTYPE_OUT> yLocal = outQueueY.DeQue<DTYPE_OUT>();
+    if constexpr(true){
+      AscendC::DataCopyExtParams copyParams{1, static_cast<uint32_t>(blockLength*sizeof(DTYPE_OUT)), 0, 0, 0};
+      DataCopyPad(yGm[z * cycles * interval + i * interval + jBlock], yLocal, copyParams);
+    }else{
+      DataCopy(
+        yGm[z * cycles * interval + i * interval + jBlock],
+        yLocal, 
+        blockLength);
+    }
+    outQueueY.FreeTensor(yLocal);
+  }
+
+  __aicore__ inline void ComputeBlock(int32_t z, int32_t i, int32_t jBlock, int32_t blockLength,
+                                 LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>, float, T>> temp1) {
+    LocalTensor<DTYPE_INPUT> xLocal = inQueueX.DeQue<DTYPE_INPUT>();
+    LocalTensor<DTYPE_OUT> yLocal = outQueueY.AllocTensor<DTYPE_OUT>();
+    if (i == 0) {
+      Duplicate(temp1, static_cast<std::conditional_t<std::is_same_v<T, bfloat16_t>, float, T>>(0), blockLength);
+    }
+
+    if constexpr (std::is_same_v<T, bfloat16_t>){
+      LocalTensor<float> xTemp = tmpX.Get<float>();
+      LocalTensor<float> yTemp = tmpY.Get<float>();
+      Cast(xTemp, xLocal, RoundMode::CAST_NONE, blockLength);
+      Cast(yTemp, temp1, RoundMode::CAST_NONE, blockLength);
+
+      Exp(xTemp, xTemp, blockLength);
+      // y_i <- temp1 + x_i
+      Add(yTemp, temp1, xTemp, blockLength);
+      // temp1 <- y
+      DataCopy(temp1, yTemp, blockLength);
+      Log(yTemp, yTemp, blockLength);
+
+      Cast(yLocal, yTemp, RoundMode::CAST_RINT, blockLength);
+      tmpX.FreeTensor(xTemp);
+      tmpY.FreeTensor(yTemp);
+    }else{
+
+      Exp(xLocal, xLocal, blockLength);
+      // y_i <- temp1 + x_i
+      Add(yLocal, temp1, xLocal, blockLength);
+      // temp1 <- y
+      DataCopy(temp1, yLocal, blockLength);
+      Log(yLocal, yLocal, blockLength);
+    }
+
+    outQueueY.EnQue<DTYPE_OUT>(yLocal);
+    inQueueX.FreeTensor(xLocal);
+  }
+
+  __aicore__ inline void CopyIn(int32_t z, int32_t i, int32_t length) {
+    LocalTensor<DTYPE_INPUT> xLocal = inQueueX.AllocTensor<DTYPE_INPUT>();
+    if constexpr (true){
+      AscendC::DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+      AscendC::DataCopyExtParams copyParams{static_cast<uint16_t>(length), static_cast<uint32_t>(this->interval*sizeof(DTYPE_INPUT)), 0, 0, 0};
+      DataCopyPad(xLocal, xGm[z * cycles * interval + i * interval], copyParams, padParams);
+    }else{
+      DataCopy(
+        xLocal,
+        xGm[z * cycles * interval + i * interval],
         length*this->interval);
     }
     inQueueX.EnQue(xLocal);
   }
-  __aicore__ inline void CopyOut(int32_t z, int32_t i, int32_t j, int32_t length) {
+
+  __aicore__ inline void CopyOut(int32_t z, int32_t i, int32_t length) {
     LocalTensor<DTYPE_OUT> yLocal = outQueueY.DeQue<DTYPE_OUT>();
-    if(true){
+    if constexpr(true){
       AscendC::DataCopyExtParams copyParams{static_cast<uint16_t>(length), static_cast<uint32_t>(this->interval*sizeof(DTYPE_OUT)), 0, 0, 0};
-      DataCopyPad(yGm[z * cycles * interval + i * interval + j * this->tileDataMaxNum], yLocal, copyParams);
+      DataCopyPad(yGm[z * cycles * interval + i * interval], yLocal, copyParams);
     }else{
       DataCopy(
-        yGm[z * cycles * interval + i * interval + j * this->tileDataMaxNum],
+        yGm[z * cycles * interval + i * interval],
         yLocal, 
         length*this->interval);
     }
     outQueueY.FreeTensor(yLocal);
   }
 
-  __aicore__ inline void Compute(int32_t z, int32_t i, int32_t j, int32_t length,
+  __aicore__ inline void Compute(int32_t z, int32_t i, int32_t length,
                                  LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>, float, T>> temp1) {
     LocalTensor<DTYPE_INPUT> xLocal = inQueueX.DeQue<DTYPE_INPUT>();
     LocalTensor<DTYPE_OUT> yLocal = outQueueY.AllocTensor<DTYPE_OUT>();
@@ -131,102 +213,39 @@ private:
       LocalTensor<float> yTemp = tmpY.Get<float>();
       Cast(xTemp, xLocal, RoundMode::CAST_NONE, length*this->intervalPad);
       Cast(yTemp, temp1, RoundMode::CAST_NONE, this->intervalPad);
-      
+
+      Exp(xTemp, xTemp, length*this->intervalPad);
       // y_i <- temp1 + x_i
       Add(yTemp, temp1, xTemp, this->intervalPad);
       for(int32_t k=0;k<length-1;k++){
         // y_{k+1} <- y_k + x_{k+1}
         Add(yTemp[this->intervalPad*(k+1)], yTemp[this->intervalPad*k], xTemp[this->intervalPad*(k+1)], this->intervalPad);
+        Log(yTemp[this->intervalPad*k], yTemp[this->intervalPad*k], this->intervalPad);
       }
       // temp1 <- y
       DataCopy(temp1, yTemp[this->intervalPad*(length-1)], this->intervalPad);
+      Log(yTemp[this->intervalPad*(length-1)], yTemp[this->intervalPad*(length-1)], this->intervalPad);
 
       Cast(yLocal, yTemp, RoundMode::CAST_RINT, length*this->intervalPad);
       tmpX.FreeTensor(xTemp);
       tmpY.FreeTensor(yTemp);
     }else{
+
+      Exp(xLocal, xLocal, length*this->intervalPad);
       // y_i <- temp1 + x_i
       Add(yLocal, temp1, xLocal, this->intervalPad);
       for(int32_t k=0;k<length-1;k++){
         // y_{k+1} <- y_k + x_{k+1}
         Add(yLocal[this->intervalPad*(k+1)], yLocal[this->intervalPad*k], xLocal[this->intervalPad*(k+1)], this->intervalPad);
+        Log(yLocal[this->intervalPad*k], yLocal[this->intervalPad*k], this->intervalPad);
       }
       // temp1 <- y
       DataCopy(temp1, yLocal[this->intervalPad*(length-1)], this->intervalPad);
+      Log(yLocal[this->intervalPad*(length-1)], yLocal[this->intervalPad*(length-1)], this->intervalPad);
     }
 
     outQueueY.EnQue<DTYPE_OUT>(yLocal);
     inQueueX.FreeTensor(xLocal);
-  }
-  __aicore__ inline void CopyIn(int32_t i, int32_t j, int32_t z) {
-    LocalTensor<DTYPE_INPUT> xLocal = inQueueX.AllocTensor<DTYPE_INPUT>();
-    if ((this->cycles - 1) == j)
-      DataCopy(
-          xLocal,
-          xGm[i * cycles * interval + j * interval + z * this->tileDataMaxNum],
-          this->interval);
-    else if ((this->cycles - 2) == j)
-      DataCopy(
-          xLocal,
-          xGm[i * cycles * interval + j * interval + z * this->tileDataMaxNum],
-          this->interval * 2);
-    else
-      DataCopy(
-          xLocal,
-          xGm[i * cycles * interval + j * interval + z * this->tileDataMaxNum],
-          this->interval * 3);
-    inQueueX.EnQue(xLocal);
-  }
-  __aicore__ inline void Compute(int32_t i, int32_t j, int32_t z,
-                                 LocalTensor<DTYPE_OUT> temp1) {
-    LocalTensor<DTYPE_INPUT> xLocal = inQueueX.DeQue<DTYPE_INPUT>();
-    LocalTensor<DTYPE_OUT> yLocal = outQueueY.AllocTensor<DTYPE_OUT>();
-    if (j == 0) {
-      Duplicate(temp1, static_cast<DTYPE_INPUT>(0), this->interval);
-    }
-
-    if constexpr (std::is_same_v<T, float>) {
-      if ((this->cycles - 1) == j) {
-        Add(temp1, temp1, xLocal, this->interval);
-        Adds(yLocal, temp1, static_cast<DTYPE_INPUT>(0), this->interval);
-      } else if ((this->cycles - 2) == j) {
-        Add(yLocal, temp1, xLocal, this->interval);
-        Add(yLocal[this->interval], yLocal, xLocal[this->interval],
-            this->interval);
-        Adds(temp1, yLocal[this->interval], static_cast<DTYPE_INPUT>(0),
-             this->interval);
-      } else {
-        Add(yLocal, temp1, xLocal, this->interval);
-        Add(yLocal[this->interval], yLocal, xLocal[this->interval],
-            this->interval);
-        Add(yLocal[this->interval * 2], yLocal[this->interval],
-            xLocal[this->interval * 2], this->interval);
-        Adds(temp1, yLocal[this->interval * 2], static_cast<DTYPE_INPUT>(0),
-             this->interval);
-      }
-    }
-
-    outQueueY.EnQue<DTYPE_OUT>(yLocal);
-    inQueueX.FreeTensor(xLocal);
-  }
-  __aicore__ inline void CopyOut(int32_t i, int32_t j, int32_t z) {
-    LocalTensor<DTYPE_OUT> yLocal = outQueueY.DeQue<DTYPE_OUT>();
-
-    if ((this->cycles - 1) == j) {
-      DataCopy(
-          yGm[i * cycles * interval + j * interval + z * this->tileDataMaxNum],
-          yLocal, this->interval);
-    } else if ((this->cycles - 2) == j) {
-      DataCopy(
-          yGm[i * cycles * interval + j * interval + z * this->tileDataMaxNum],
-          yLocal, this->interval * 2);
-    } else {
-      DataCopy(
-          yGm[i * cycles * interval + j * interval + z * this->tileDataMaxNum],
-          yLocal, this->interval * 3);
-    }
-
-    outQueueY.FreeTensor(yLocal);
   }
 
 private:
@@ -253,7 +272,6 @@ private:
   int32_t tileDataMaxNum;
 
   int32_t circulate;
-  int32_t SingleData;
   int32_t lastHoleData;
 };
 

@@ -31,7 +31,17 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     uint64_t ubSize;
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize); //获取硬件平台存储空间 UB 的内存大小
-    int32_t tileDataMaxNum = ubSize / 32 / 4 / 5 * 32;// *6;
+
+    int32_t tileDataMaxNum;
+    auto dt = context->GetInputTensor(0)->GetDataType();
+    if (dt == ge::DT_FLOAT16){
+        tileDataMaxNum = ubSize / 2 / 5 / 32 * 32;// *6;
+    } else if(dt == ge::DT_BF16){  // 
+        tileDataMaxNum = ubSize / (2*4+3*4) / 32 * 32;// *6;
+    } else{ // float32
+        tileDataMaxNum = ubSize / 4 / 5 / 32 * 32;// *6;
+    }
+
     tiling.set_tileDataMaxNum(tileDataMaxNum);//(5*1024);//(30*1024); //每次处理的数据量
 
     context->SetBlockDim(1);
