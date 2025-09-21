@@ -3,13 +3,16 @@
 #include "register/op_def_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 #include <algorithm>
+#include <cstdint>
 
+constexpr int32_t LARGE_CYCLES=100000;
 namespace optiling {
 static ge::graphStatus TilingFunc(gert::TilingContext* context)
 {
     LogcumsumexpTilingData tiling;
 
     auto shape_x = context->GetInputTensor(0)->GetOriginShape();
+    auto dim = *(context->GetAttrs()->GetInt(0));
 
     int32_t input_ndarray[10];
     int32_t input_dimensional;
@@ -23,6 +26,14 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
         size *= input_ndarray[i];
     }
 
+    int32_t loopCount = 1;
+
+    for (int32_t i = 0; i < dim; i++) {
+      loopCount *= input_ndarray[i];
+    }
+
+    int32_t cycles = input_ndarray[dim];
+
     tiling.set_size(size);
     tiling.set_dim(*context->GetAttrs()->GetInt(0));
     tiling.set_input_ndarray(input_ndarray);
@@ -35,16 +46,30 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     int32_t tileDataMaxNum;
     auto dt = context->GetInputTensor(0)->GetDataType();
     if (dt == ge::DT_FLOAT16){
-        tileDataMaxNum = ubSize / 2 / 5 / 32 * 32;// *6;
+        if (cycles>LARGE_CYCLES){
+            tileDataMaxNum = ubSize / (2*4+4*4) / 32 * 32;// *6;
+        }else{
+            // tileDataMaxNum = ubSize / 2 / 5 / 32 * 32;// *6;
+            tileDataMaxNum = ubSize / (2*4+3*4) / 32 * 32;// *6;
+        }
     } else if(dt == ge::DT_BF16){  // 
-        tileDataMaxNum = ubSize / (2*4+3*4) / 32 * 32;// *6;
+        if (cycles>LARGE_CYCLES){
+            tileDataMaxNum = ubSize / (2*4+4*4) / 32 * 32;// *6;
+        }else{
+            tileDataMaxNum = ubSize / (2*4+3*4) / 32 * 32;// *6;
+        }
     } else{ // float32
-        tileDataMaxNum = ubSize / 4 / 5 / 32 * 32;// *6;
+        if (cycles>LARGE_CYCLES){
+            tileDataMaxNum = ubSize / 4 / 6 / 32 * 32;// *6;
+        }else{
+            tileDataMaxNum = ubSize / 4 / 5 / 32 * 32;// *6;
+        }
     }
 
+    uint32_t  aivNum = std::min((uint32_t)ascendcPlatform.GetCoreNumAiv(),(uint32_t)loopCount);
     tiling.set_tileDataMaxNum(tileDataMaxNum);//(5*1024);//(30*1024); //每次处理的数据量
 
-    context->SetBlockDim(1);
+    context->SetBlockDim(aivNum);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
     return ge::GRAPH_SUCCESS;
