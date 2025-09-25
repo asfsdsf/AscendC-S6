@@ -1,19 +1,19 @@
 #include "kernel_operator.h"
-#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 
 using namespace AscendC;
 constexpr int32_t BUFFER_NUM = 2;  // 2 means enable double buffer mode.
-constexpr int32_t LARGE_CYCLES=100000;
+constexpr int32_t LARGE_CYCLES=50000;
 constexpr int32_t BASE_CYCLES_STEP=100;
 constexpr bool toPrint=false;
+constexpr bool USE_MAX_OFF=true;
 
 template <typename T> class KernelLogcumsumexp {
 public:
   __aicore__ inline KernelLogcumsumexp() {}
   __aicore__ inline void Init(GM_ADDR input, GM_ADDR out,
-                              int32_t dim, int32_t size, int32_t input_ndarray[],
+                              int32_t dim, uint64_t interval, int32_t input_ndarray[],
                               int32_t input_dimensional, int32_t tileDataMaxNum) {
     ASSERT(GetBlockNum() != 0 && "block dim can not be zero!");
 
@@ -31,7 +31,6 @@ public:
       this->dim += this->input_dimensional;
 
     int32_t cycles = 1;
-    int32_t interval = 1;
     int32_t loopCount = 1;
 
     for (int32_t i = 0; i < this->dim; i++) {
@@ -51,46 +50,34 @@ public:
 
     cycles = this->input_ndarray[this->dim];
 
-    for (int32_t i = this->dim + 1; i < this->input_dimensional; i++) {
-      interval *= this->input_ndarray[i];
-    }
-
-    xGm.SetGlobalBuffer(reinterpret_cast<__gm__ DTYPE_INPUT *>(input)+loopStart*cycles*interval, loopCount*cycles*interval + 32);
-    yGm.SetGlobalBuffer(reinterpret_cast<__gm__ DTYPE_OUT *>(out)+loopStart*cycles*interval, loopCount*cycles*interval + 32);
+    xGm.SetGlobalBuffer(reinterpret_cast<__gm__ DTYPE_INPUT *>(input)+interval*loopStart*cycles, interval*loopCount*cycles + 32);
+    yGm.SetGlobalBuffer(reinterpret_cast<__gm__ DTYPE_OUT *>(out)+interval*loopStart*cycles, interval*loopCount*cycles + 32);
 
     const uint32_t BLOCK_SIZE = 32;
     uint32_t alignNum = BLOCK_SIZE/sizeof(T);
 
     this->cycles = cycles;
     this->interval = interval;
-    this->intervalPad = ((interval + alignNum - 1) / alignNum) * alignNum;;
+    this->interval64 = interval;
+    this->intervalPad = ((interval + alignNum - 1) / alignNum) * alignNum;
 
-    this->circulate = interval > 0 ? interval / tileDataMaxNum : 0;
-    if (tileDataMaxNum != 0) {
-      this->lastHoleData = interval % tileDataMaxNum;
-    } else {
-      // Handle the case where tileDataMaxNum is 0, for example:
-      this->lastHoleData = 0; // or any other appropriate action
-    }
     pipe.InitBuffer(inQueueX, BUFFER_NUM, tileDataMaxNum * sizeof(DTYPE_INPUT));
     pipe.InitBuffer(outQueueY, BUFFER_NUM, tileDataMaxNum * sizeof(DTYPE_OUT));
+    using K = std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>;
     useCyclesBase=false;
-    if constexpr (std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>){
-      pipe.InitBuffer(tmpX, tileDataMaxNum * sizeof(float));
-      pipe.InitBuffer(tmpY, tileDataMaxNum * sizeof(float));
-      pipe.InitBuffer(QueueTemp, tileDataMaxNum * sizeof(float));
-      if(this->cycles>LARGE_CYCLES){
-        baseCyclesStep = BASE_CYCLES_STEP;
-        useCyclesBase=true;
-        pipe.InitBuffer(QueueBase, tileDataMaxNum * sizeof(float));
-      }
-    }else{
-      pipe.InitBuffer(QueueTemp, tileDataMaxNum * sizeof(T));
-      if(this->cycles>LARGE_CYCLES){
-        baseCyclesStep = BASE_CYCLES_STEP;
-        useCyclesBase=true;
-        pipe.InitBuffer(QueueBase, tileDataMaxNum * sizeof(DTYPE_INPUT));
-      }
+    if constexpr(std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>){
+      pipe.InitBuffer(tmpX, tileDataMaxNum * sizeof(K));
+      pipe.InitBuffer(tmpY, tileDataMaxNum * sizeof(K));
+    }
+    pipe.InitBuffer(QueueTemp, tileDataMaxNum * sizeof(K));
+    if(this->cycles>LARGE_CYCLES){
+      baseCyclesStep = BASE_CYCLES_STEP;
+      useCyclesBase=true;
+      pipe.InitBuffer(QueueBase, tileDataMaxNum * sizeof(K));
+    }
+    if constexpr(USE_MAX_OFF){
+      pipe.InitBuffer(runningMaxQueue, tileDataMaxNum * sizeof(K));
+      pipe.InitBuffer(newMaxQueue, tileDataMaxNum * sizeof(K));
     }
   }
 
@@ -100,40 +87,53 @@ public:
     // TODO: check whether needed to free these two tensors
     LocalTensor<K> temp1 = QueueTemp.Get<K>();
     LocalTensor<K> base;
+    LocalTensor<K> runningMax;
     if (useCyclesBase){
       base = QueueBase.Get<K>();
     }
+    if constexpr(USE_MAX_OFF){
+      runningMax = runningMaxQueue.Get<K>();
+    }
 
+    if (interval64<=tileDataMaxNum){
     int32_t maxLength = tileDataMaxNum/intervalPad;
-    if (intervalPad<=tileDataMaxNum){
     baseCyclesStep=baseCyclesStep-baseCyclesStep%maxLength;
     if (maxLength>baseCyclesStep){
       baseCyclesStep = maxLength;
     }
     for (int32_t z = 0; z < loopCount; z++) {
+      if constexpr (toPrint)
+          if (z>2) break;
 
       for (int32_t i = 0; i < cycles; i += maxLength) {
+        if constexpr (toPrint)
+            if (i>2) break;
         int32_t length = cycles-i>maxLength?maxLength:cycles-i;
         CopyIn(z, i, length);
         if(useCyclesBase)
-          Compute<true>(z, i, length, temp1, base);
+          Compute<true>(z, i, length, temp1, base, runningMax);
         else
-          Compute<false>(z, i, length, temp1, base);
+          Compute<false>(z, i, length, temp1, base, runningMax);
         CopyOut(z, i, length);
       }
     }
     }
     else
     for (int32_t z = 0; z < loopCount; z++) {
-
-      for (int32_t jBlock = 0; jBlock < interval; jBlock += tileDataMaxNum){
-        int32_t blockLength = interval-jBlock >tileDataMaxNum?tileDataMaxNum:interval-jBlock;
+      if constexpr (toPrint)
+          if (z>2) break;
+      for (uint64_t jBlock = 0; jBlock < interval64; jBlock += tileDataMaxNum){
+        if constexpr (toPrint)
+            if (jBlock>2) break;
+        int32_t blockLength = interval64-jBlock >tileDataMaxNum?tileDataMaxNum:interval64-jBlock;
         for (int32_t i = 0; i < cycles; i += 1) {
+          if constexpr (toPrint)
+              if (i>2) break;
           CopyInBlock(z, i, jBlock, blockLength);
           if(useCyclesBase)
-            ComputeBlock<true>(z, i, jBlock, blockLength, temp1, base);
+            ComputeBlock<true>(z, i, jBlock, blockLength, temp1, base, runningMax);
           else
-            ComputeBlock<false>(z, i, jBlock, blockLength, temp1, base);
+            ComputeBlock<false>(z, i, jBlock, blockLength, temp1, base, runningMax);
           CopyOutBlock(z, i, jBlock, blockLength);
         }
       }
@@ -143,32 +143,35 @@ public:
     if (useCyclesBase){
       QueueBase.FreeTensor(base);
     }
+    if constexpr(USE_MAX_OFF){
+      runningMaxQueue.FreeTensor(runningMax);
+    }
   }
 
 private:
-  __aicore__ inline void CopyInBlock(int32_t z, int32_t i, int32_t jBlock, int32_t blockLength) {
+  __aicore__ inline void CopyInBlock(int32_t z, int32_t i, uint64_t jBlock, int32_t blockLength) {
     LocalTensor<DTYPE_INPUT> xLocal = inQueueX.AllocTensor<DTYPE_INPUT>();
     if constexpr (true){
       AscendC::DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
       AscendC::DataCopyExtParams copyParams{1, static_cast<uint32_t>(blockLength*sizeof(DTYPE_INPUT)), 0, 0, 0};
-      DataCopyPad(xLocal, xGm[z * cycles * interval + i * interval + jBlock], copyParams, padParams);
+      DataCopyPad(xLocal, xGm[interval64 * z * cycles + interval64 * i  + jBlock], copyParams, padParams);
     }else{
       DataCopy(
         xLocal,
-        xGm[z * cycles * interval + i * interval + jBlock],
+        xGm[interval64 * z * cycles + interval64 * i + jBlock],
         blockLength);
     }
     inQueueX.EnQue(xLocal);
   }
 
-  __aicore__ inline void CopyOutBlock(int32_t z, int32_t i, int32_t jBlock, int32_t blockLength) {
+  __aicore__ inline void CopyOutBlock(int32_t z, int32_t i, uint64_t jBlock, int32_t blockLength) {
     LocalTensor<DTYPE_OUT> yLocal = outQueueY.DeQue<DTYPE_OUT>();
     if constexpr(true){
       AscendC::DataCopyExtParams copyParams{1, static_cast<uint32_t>(blockLength*sizeof(DTYPE_OUT)), 0, 0, 0};
-      DataCopyPad(yGm[z * cycles * interval + i * interval + jBlock], yLocal, copyParams);
+      DataCopyPad(yGm[interval64 * z * cycles + interval64 * i  + jBlock], yLocal, copyParams);
     }else{
       DataCopy(
-        yGm[z * cycles * interval + i * interval + jBlock],
+        yGm[interval64 * z * cycles + interval64 * i + jBlock],
         yLocal, 
         blockLength);
     }
@@ -176,14 +179,32 @@ private:
   }
 
   template<bool largeCycles>
-  __aicore__ inline void ComputeBlock(int32_t z, int32_t i, int32_t jBlock, int32_t blockLength,
-                                 LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> temp1, LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> base) {
+  __aicore__ inline void ComputeBlock(int32_t z, int32_t i, uint64_t jBlock, int32_t blockLength,
+                                 LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> temp1, LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> base, LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> runningMax) {
+    using K=std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>;
     LocalTensor<DTYPE_INPUT> xLocal = inQueueX.DeQue<DTYPE_INPUT>();
     LocalTensor<DTYPE_OUT> yLocal = outQueueY.AllocTensor<DTYPE_OUT>();
+    LocalTensor<float> newMax;
+    LocalTensor<K> xTemp;
+    LocalTensor<K> yTemp;
+    constexpr bool isHalf=std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>;
+    if constexpr(isHalf){
+      xTemp = tmpX.Get<float>();
+      yTemp = tmpY.Get<float>();
+      Cast(xTemp, xLocal, RoundMode::CAST_NONE, blockLength);
+    }else{
+      xTemp = xLocal;
+      yTemp = yLocal;
+    }
+    if constexpr(USE_MAX_OFF){
+      newMax = newMaxQueue.Get<float>();
+    }
+
+
     if (i == 0) {
       Duplicate(temp1, static_cast<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>>(0), blockLength);
-      if constexpr(largeCycles)
-        Duplicate(base, static_cast<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>>(0), blockLength);
+      if constexpr(largeCycles) Duplicate(base, static_cast<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>>(0), blockLength);
+      if constexpr(USE_MAX_OFF) DataCopy(runningMax, xTemp, blockLength);
     }
 
     if constexpr(largeCycles)
@@ -192,35 +213,40 @@ private:
         Duplicate(temp1, static_cast<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>>(0), blockLength);
       }
 
-    if constexpr (std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>){
-      LocalTensor<float> xTemp = tmpX.Get<float>();
-      LocalTensor<float> yTemp = tmpY.Get<float>();
-      Cast(xTemp, xLocal, RoundMode::CAST_NONE, blockLength);
-      // Cast(yTemp, temp1, RoundMode::CAST_NONE, blockLength);
 
-      Exp(xTemp, xTemp, blockLength);
-      // y_i <- temp1 + x_i
-      Add(yTemp, temp1, xTemp, blockLength);
-      // temp1 <- y
-      DataCopy(temp1, yTemp, blockLength);
-
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
+    if constexpr(USE_MAX_OFF){
+      Max(newMax, xTemp, runningMax, blockLength);
+      Sub(runningMax, runningMax, newMax, blockLength);
+      Exp(runningMax, runningMax, blockLength);
+      Mul(temp1, temp1, runningMax, blockLength);
       if constexpr(largeCycles)
-        Add(yTemp, yTemp, base, blockLength);
-      Log(yTemp, yTemp, blockLength);
+        Mul(base, base, runningMax, blockLength);
+      Sub(xTemp, xTemp, newMax, blockLength);
+    } 
 
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
+    Exp(xTemp, xTemp, blockLength);
+    // y_i <- temp1 + x_i
+    Add(yTemp, temp1, xTemp, blockLength);
+    // temp1 <- y
+    DataCopy(temp1, yTemp, blockLength);
+
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
+    if constexpr(largeCycles)
+      Add(yTemp, yTemp, base, blockLength);
+    Log(yTemp, yTemp, blockLength);
+
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
+    if constexpr(USE_MAX_OFF){
+      Add(yTemp, yTemp, newMax, blockLength);
+      DataCopy(runningMax, newMax, blockLength);
+    }
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
+    if constexpr(isHalf) {
       Cast(yLocal, yTemp, RoundMode::CAST_RINT, blockLength);
       tmpX.FreeTensor(xTemp);
       tmpY.FreeTensor(yTemp);
-    }else{
-
-      Exp(xLocal, xLocal, blockLength);
-      // y_i <- temp1 + x_i
-      Add(yLocal, temp1, xLocal, blockLength);
-      // temp1 <- y
-      DataCopy(temp1, yLocal, blockLength);
-      if constexpr(largeCycles)
-        Add(yLocal, yLocal, base, blockLength);
-      Log(yLocal, yLocal, blockLength);
     }
 
     outQueueY.EnQue<DTYPE_OUT>(yLocal);
@@ -258,69 +284,132 @@ private:
 
   template<bool largeCycles>
   __aicore__ inline void Compute(int32_t z, int32_t i, int32_t length,
-                                 LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> temp1, LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> base) {
+                                 LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> temp1, LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> base, LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> runningMax) {
+    using K=std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>;
+    LocalTensor<K> xTemp;
+    LocalTensor<K> yTemp;
     LocalTensor<DTYPE_INPUT> xLocal = inQueueX.DeQue<DTYPE_INPUT>();
     LocalTensor<DTYPE_OUT> yLocal = outQueueY.AllocTensor<DTYPE_OUT>();
+    LocalTensor<float> newMax;
+    constexpr bool isHalf=std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>;
+    if constexpr(isHalf){
+      xTemp = tmpX.Get<float>();
+      yTemp = tmpY.Get<float>();
+      Cast(xTemp, xLocal, RoundMode::CAST_NONE, length*intervalPad);
+    }else{
+      xTemp = xLocal;
+      yTemp = yLocal;
+    }
+
+    if constexpr(USE_MAX_OFF){
+      newMax = newMaxQueue.Get<float>();
+    }
     if (i == 0) {
-      Duplicate(temp1, static_cast<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>>(0), this->intervalPad);
+      Duplicate(temp1, static_cast<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>>(0), intervalPad);
       if constexpr(largeCycles)
-        Duplicate(base, static_cast<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>>(0), this->intervalPad);
+        Duplicate(base, static_cast<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>>(0), intervalPad);
+      if constexpr (USE_MAX_OFF) DataCopy(runningMax, xTemp, intervalPad);
     }
 
     if constexpr(largeCycles)
       if (i%baseCyclesStep==0){
-        Add(base, base, temp1, this->intervalPad);
-        Duplicate(temp1, static_cast<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>>(0), this->intervalPad);
+        Add(base, base, temp1, intervalPad);
+        Duplicate(temp1, static_cast<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>>(0), intervalPad);
       }
 
-    if constexpr (std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>){
-      LocalTensor<float> xTemp = tmpX.Get<float>();
-      LocalTensor<float> yTemp = tmpY.Get<float>();
-      Cast(xTemp, xLocal, RoundMode::CAST_NONE, length*this->intervalPad);
-      // Cast(yTemp, temp1, RoundMode::CAST_NONE, this->intervalPad);
-      Exp(xTemp, xTemp, length*this->intervalPad);
-      // y_i <- temp1 + x_i
-      Add(yTemp, temp1, xTemp, this->intervalPad);
-      for(int32_t k=0;k<length-1;k++){
-        // y_{k+1} <- y_k + x_{k+1}
-        Add(yTemp[this->intervalPad*(k+1)], yTemp[this->intervalPad*k], xTemp[this->intervalPad*(k+1)], this->intervalPad);
-        // TODO: Do add and log for all length at one time
-        if constexpr(largeCycles)
-          Add(yTemp[this->intervalPad*k], yTemp[this->intervalPad*k], base, this->intervalPad);
-        Log(yTemp[this->intervalPad*k], yTemp[this->intervalPad*k], this->intervalPad);
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, x[i+1]=%f, y[i+1]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), xTemp.GetValue(intervalPad), yTemp.GetValue(intervalPad), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
+    if constexpr(USE_MAX_OFF){
+      if constexpr (USE_MAX_OFF) {
+        // newMax = max(x[i+1],runningMax)
+        Max(newMax, xTemp, runningMax, intervalPad);
+        // y[i+1] = y[i] * exp(runningMax-newMax)
+        Sub(yTemp, runningMax, newMax, intervalPad);
+        Exp(yTemp, yTemp, intervalPad);
+        if constexpr (largeCycles)
+          Mul(base, yTemp, base, intervalPad);
+        Mul(yTemp, temp1, yTemp, intervalPad);
+        Sub(xTemp, xTemp, newMax, intervalPad);
       }
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, x[i+1]=%f, y[i+1]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), xTemp.GetValue(intervalPad), yTemp.GetValue(intervalPad), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
+      Exp(xTemp, xTemp, intervalPad);
+      // y_i <- temp1 + x_i
+      Add(yTemp, yTemp, xTemp, intervalPad);
+      if constexpr(USE_MAX_OFF){
+        DataCopy(runningMax, newMax, intervalPad);
+      }
+
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, x[i+1]=%f, y[i+1]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), xTemp.GetValue(intervalPad), yTemp.GetValue(intervalPad), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
+      for(int32_t k=0;k<length-1;k++){
+        if constexpr (USE_MAX_OFF){
+          Max(newMax, xTemp[intervalPad*(k+1)], runningMax, intervalPad);
+          Sub(yTemp[intervalPad*(k+1)], runningMax, newMax, intervalPad);
+          Exp(yTemp[intervalPad*(k+1)], yTemp[intervalPad*(k+1)], intervalPad);
+          if constexpr (largeCycles)
+            Mul(base, yTemp[intervalPad*(k+1)], base, intervalPad);
+          Mul(yTemp[intervalPad*(k+1)], yTemp[intervalPad*(k+1)], yTemp[intervalPad*k], intervalPad);
+          Sub(xTemp[intervalPad*(k+1)], xTemp[intervalPad*(k+1)], newMax, intervalPad);
+        }
+        Exp(xTemp[intervalPad*(k+1)], xTemp[intervalPad*(k+1)], intervalPad);
+        // y_{k+1} <- y_k + x_{k+1}
+        if constexpr (USE_MAX_OFF)
+          Add(yTemp[intervalPad*(k+1)], yTemp[intervalPad*(k+1)], xTemp[intervalPad*(k+1)], intervalPad);
+        else
+          Add(yTemp[intervalPad*(k+1)], yTemp[intervalPad*k], xTemp[intervalPad*(k+1)], intervalPad);
+
+        if constexpr(largeCycles)
+          Add(yTemp[intervalPad*k], yTemp[intervalPad*k], base, intervalPad);
+        Log(yTemp[intervalPad*k], yTemp[intervalPad*k], intervalPad);
+        if constexpr(USE_MAX_OFF){
+          Add(yTemp[intervalPad*k], yTemp[intervalPad*k], runningMax, intervalPad);
+          DataCopy(runningMax, newMax, intervalPad);
+        }
+      }
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, x[i+1]=%f, y[i+1]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), xTemp.GetValue(intervalPad), yTemp.GetValue(intervalPad), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
       // temp1 <- y
-      DataCopy(temp1, yTemp[this->intervalPad*(length-1)], this->intervalPad);
+      DataCopy(temp1, yTemp[intervalPad*(length-1)], intervalPad);
 
       if constexpr(largeCycles)
-        Add(yTemp[this->intervalPad*(length-1)], yTemp[this->intervalPad*(length-1)], base, this->intervalPad);
-      Log(yTemp[this->intervalPad*(length-1)], yTemp[this->intervalPad*(length-1)], this->intervalPad);
+        Add(yTemp[intervalPad*(length-1)], yTemp[intervalPad*(length-1)], base, intervalPad);
+      Log(yTemp[intervalPad*(length-1)], yTemp[intervalPad*(length-1)], intervalPad);
+      if constexpr(USE_MAX_OFF){
+        Add(yTemp[intervalPad*(length-1)], yTemp[intervalPad*(length-1)], runningMax, intervalPad);
+      }
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, x[i+1]=%f, y[i+1]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), xTemp.GetValue(intervalPad), yTemp.GetValue(intervalPad), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
+    }else{
+      // Cast(yTemp, temp1, RoundMode::CAST_NONE, intervalPad);
+      Exp(xTemp, xTemp, length*intervalPad);
+      // y_i <- temp1 + x_i
+      Add(yTemp, temp1, xTemp, intervalPad);
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, x[i+1]=%f, y[i+1]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), xTemp.GetValue(intervalPad), yTemp.GetValue(intervalPad), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
+      for(int32_t k=0;k<length-1;k++){
 
-      Cast(yLocal, yTemp, RoundMode::CAST_RINT, length*this->intervalPad);///RoundMode::{{{CAST_RINT,CAST_FLOOR,CAST_CEIL,CAST_ROUND,CAST_TRUNC,CAST_ODD,CAST_NONE}}},'''Cast types'''
+        // y_{k+1} <- y_k + x_{k+1}
+        Add(yTemp[intervalPad*(k+1)], yTemp[intervalPad*k], xTemp[intervalPad*(k+1)], intervalPad);
+        if constexpr(largeCycles)
+          Add(yTemp[intervalPad*k], yTemp[intervalPad*k], base, intervalPad);
+      }
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, x[i+1]=%f, y[i+1]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), xTemp.GetValue(intervalPad), yTemp.GetValue(intervalPad), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
+      // temp1 <- y
+      DataCopy(temp1, yTemp[intervalPad*(length-1)], intervalPad);
+
+      if constexpr(largeCycles)
+        Add(yTemp[intervalPad*(length-1)], yTemp[intervalPad*(length-1)], base, intervalPad);
+      Log(yTemp, yTemp, intervalPad*length);
+    if constexpr (toPrint) printf("i=%d, x[i]=%f, y[i]=%f, x[i+1]=%f, y[i+1]=%f, base=%f, newMax=%f, runningMax=%f\n", i, xTemp.GetValue(0), yTemp.GetValue(0), xTemp.GetValue(intervalPad), yTemp.GetValue(intervalPad), base.GetValue(0), newMax.GetValue(0), runningMax.GetValue(0));
+    }
+
+    if constexpr(isHalf){
+      Cast(yLocal, yTemp, RoundMode::CAST_RINT, length*intervalPad);///RoundMode::{{{CAST_RINT,CAST_FLOOR,CAST_CEIL,CAST_ROUND,CAST_TRUNC,CAST_ODD,CAST_NONE}}},'''Cast types'''
       tmpX.FreeTensor(xTemp);
       tmpY.FreeTensor(yTemp);
-    }else{
-
-      Exp(xLocal, xLocal, length*this->intervalPad);
-      // y_i <- temp1 + x_i
-      Add(yLocal, temp1, xLocal, this->intervalPad);
-      for(int32_t k=0;k<length-1;k++){
-        // y_{k+1} <- y_k + x_{k+1}
-        Add(yLocal[this->intervalPad*(k+1)], yLocal[this->intervalPad*k], xLocal[this->intervalPad*(k+1)], this->intervalPad);
-        if constexpr(largeCycles)
-          Add(yLocal[this->intervalPad*k], yLocal[this->intervalPad*k], base, this->intervalPad);
-        Log(yLocal[this->intervalPad*k], yLocal[this->intervalPad*k], this->intervalPad);
-      }
-      // temp1 <- y
-      DataCopy(temp1, yLocal[this->intervalPad*(length-1)], this->intervalPad);
-
-      if constexpr(largeCycles)
-        Add(yLocal[this->intervalPad*(length-1)], yLocal[this->intervalPad*(length-1)], base, this->intervalPad);
-      Log(yLocal[this->intervalPad*(length-1)], yLocal[this->intervalPad*(length-1)], this->intervalPad);
     }
 
     outQueueY.EnQue<DTYPE_OUT>(yLocal);
     inQueueX.FreeTensor(xLocal);
+
+    if constexpr(USE_MAX_OFF){
+      newMaxQueue.FreeTensor(newMax);
+    }
   }
 
 private:
@@ -331,6 +420,8 @@ private:
   TBuf<QuePosition::VECCALC> QueueBase;
   TBuf<QuePosition::VECCALC> tmpX;
   TBuf<QuePosition::VECCALC> tmpY;
+  TBuf<QuePosition::VECCALC> runningMaxQueue;
+  TBuf<QuePosition::VECCALC> newMaxQueue;
 
   bool useCyclesBase;
 
@@ -343,15 +434,15 @@ private:
   int32_t size;
 
   int32_t cycles;
-  int32_t interval;
-  int32_t intervalPad;
+  uint32_t interval;
+  uint32_t intervalPad;
+  uint64_t interval64;
   int32_t loopCount;
   int32_t baseCyclesStep;
 
   int32_t tileDataMaxNum;
 
   int32_t circulate;
-  int32_t lastHoleData;
 };
 
 extern "C" __global__ __aicore__ void logcumsumexp(GM_ADDR input,
@@ -361,7 +452,7 @@ extern "C" __global__ __aicore__ void logcumsumexp(GM_ADDR input,
   GET_TILING_DATA(tiling_data, tiling);
   // TODO: user kernel impl
   KernelLogcumsumexp<DTYPE_INPUT> op;
-  op.Init(input, out, tiling_data.dim, tiling_data.size, tiling_data.input_ndarray,
+  op.Init(input, out, tiling_data.dim, tiling_data.interval, tiling_data.input_ndarray,
           tiling_data.input_dimensional, tiling_data.tileDataMaxNum);
   op.Process();
 }
