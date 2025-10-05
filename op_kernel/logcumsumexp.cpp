@@ -4,7 +4,7 @@
 
 using namespace AscendC;
 constexpr int32_t BUFFER_NUM = 2;  // 2 means enable double buffer mode.
-constexpr int32_t LARGE_CYCLES=50000;
+constexpr int32_t LARGE_CYCLES=500000;
 constexpr int32_t BASE_CYCLES_STEP=100;
 constexpr bool toPrint=false;
 constexpr bool USE_MAX_OFF=true;
@@ -125,15 +125,24 @@ public:
       for (uint64_t jBlock = 0; jBlock < interval64; jBlock += tileDataMaxNum){
         if constexpr (toPrint)
             if (jBlock>2) break;
-        int32_t blockLength = interval64-jBlock >tileDataMaxNum?tileDataMaxNum:interval64-jBlock;
+        int32_t blockLengthPad;
+        int32_t blockLength;
+        if (interval64-jBlock >tileDataMaxNum){
+          blockLengthPad=tileDataMaxNum;
+          blockLength=tileDataMaxNum;
+        }else{
+          // TODO: intervalPad is not uint64_t, so it may be wrong. Try to fix it if needed
+          blockLengthPad=intervalPad-jBlock;
+          blockLength=interval64-jBlock;
+        }
         for (int32_t i = 0; i < cycles; i += 1) {
           if constexpr (toPrint)
               if (i>2) break;
           CopyInBlock(z, i, jBlock, blockLength);
           if(useCyclesBase)
-            ComputeBlock<true>(z, i, jBlock, blockLength, temp1, base, runningMax);
+            ComputeBlock<true>(z, i, jBlock, blockLengthPad, temp1, base, runningMax);
           else
-            ComputeBlock<false>(z, i, jBlock, blockLength, temp1, base, runningMax);
+            ComputeBlock<false>(z, i, jBlock, blockLengthPad, temp1, base, runningMax);
           CopyOutBlock(z, i, jBlock, blockLength);
         }
       }
