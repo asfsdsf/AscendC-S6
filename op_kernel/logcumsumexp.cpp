@@ -70,6 +70,8 @@ public:
       pipe.InitBuffer(tmpY, tileDataMaxNum * sizeof(K));
     }
     pipe.InitBuffer(QueueTemp, tileDataMaxNum * sizeof(K));
+    if(this->input_dimensional==1)
+      pipe.InitBuffer(SignTemp, 8192*sizeof(uint8_t));
     if(this->cycles>LARGE_CYCLES){
       baseCyclesStep = BASE_CYCLES_STEP;
       useCyclesBase=true;
@@ -81,19 +83,169 @@ public:
     }
   }
 
+
+  __aicore__ inline void ProcessGlobal() {
+    constexpr bool isHalf=std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>;
+    float runningMax;
+    float newMax;
+    float xTemp=(float)xGm.GetValue(0);
+    float yTemp;
+    float temp1=0;
+
+  }
+
+  __aicore__ inline void Log1p(LocalTensor<float>x, LocalTensor<float>tempBuf, LocalTensor<uint8_t> signTempBuf, int32_t count) {
+    // s=sign(abs(x)-1e-5)*0.5+0.5
+    // y=s*log(1+x)-(s-1)*(x-x*x*0.5)
+    auto s=tempBuf[0];
+    auto t=tempBuf[intervalPad];
+    Abs(t, x, intervalPad);
+    Adds(t, t, (float)-1e-5, intervalPad);
+    Sign(s, t, signTempBuf, intervalPad);
+    Muls(s, s, (float)0.5, intervalPad);
+    Adds(s, s, (float)0.5, intervalPad);
+    Mul(t, x, x, intervalPad);
+    Muls(t, t, (float)0.5, intervalPad);
+    Sub(t, x, t, intervalPad);
+    Adds(x, x, (float)1, intervalPad);
+    Log(x, x, intervalPad);
+    Mul(x, s, x, intervalPad);
+    Adds(s, s, (float)-1, intervalPad);
+    Mul(t, t, s, intervalPad);
+    Sub(x, x, t, intervalPad);
+  }
+
+  __aicore__ inline void ComputeTorch(int32_t z, int32_t i, int32_t length,
+                                 LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> temp1, LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> base, LocalTensor<std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>> runningMax, LocalTensor<uint8_t> signTempBuf) {
+    constexpr bool isHalf=std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>;
+    using K=std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>;
+    LocalTensor<K> xTemp;
+    LocalTensor<K> yTemp;
+    LocalTensor<DTYPE_INPUT> xLocal = inQueueX.DeQue<DTYPE_INPUT>();
+    LocalTensor<DTYPE_OUT> yLocal = outQueueY.AllocTensor<DTYPE_OUT>();
+    LocalTensor<float> newMax;
+    if constexpr(isHalf){
+      xTemp = tmpX.Get<float>();
+      yTemp = tmpY.Get<float>();
+      Cast(xTemp, xLocal, RoundMode::CAST_NONE, length*intervalPad);
+    }else{
+      xTemp = xLocal;
+      yTemp = yLocal;
+    }
+
+    if constexpr(USE_MAX_OFF){
+      newMax = newMaxQueue.Get<float>();
+      int32_t start=0;
+      if (i == 0) {
+        start=1;
+        DataCopy(yTemp, xTemp, intervalPad);
+        DataCopy(temp1, xTemp, intervalPad);
+      }
+      for(int32_t k=start;k<length;k++){
+        Max(newMax, temp1, xTemp[intervalPad*k], intervalPad);
+        Min(yTemp[intervalPad*k], temp1, xTemp[intervalPad*k], intervalPad);
+        Sub(yTemp[intervalPad*k], yTemp[intervalPad*k], newMax, intervalPad);
+        Exp(yTemp[intervalPad*k], yTemp[intervalPad*k], intervalPad);
+        // Adds(yTemp[intervalPad*k], yTemp[intervalPad*k], (float)1, intervalPad);
+        // Log(yTemp[intervalPad*k], yTemp[intervalPad*k], intervalPad);
+        Log1p(yTemp[intervalPad*k], runningMax, signTempBuf, intervalPad);
+        Add(yTemp[intervalPad*k], yTemp[intervalPad*k], newMax, intervalPad);
+        DataCopy(temp1, yTemp[intervalPad*k], intervalPad);
+      }
+    }else{
+      //pass
+    }
+    if constexpr(isHalf){
+      Cast(yLocal, yTemp, RoundMode::CAST_RINT, length*intervalPad);///RoundMode::{{{CAST_RINT,CAST_FLOOR,CAST_CEIL,CAST_ROUND,CAST_TRUNC,CAST_ODD,CAST_NONE}}},'''Cast types'''
+      tmpX.FreeTensor(xTemp);
+      tmpY.FreeTensor(yTemp);
+    }
+
+    outQueueY.EnQue<DTYPE_OUT>(yLocal);
+    inQueueX.FreeTensor(xLocal);
+
+    if constexpr(USE_MAX_OFF){
+      newMaxQueue.FreeTensor(newMax);
+    }
+  }
+
   __aicore__ inline void Process() {
+    // if (this->input_dimensional==1){
+    //   ProcessGlobal();
+    //   return;
+    // }
     using K = std::conditional_t<std::is_same_v<T, bfloat16_t>|| std::is_same_v<T, half>, float, T>;
 
     // TODO: check whether needed to free these two tensors
     LocalTensor<K> temp1 = QueueTemp.Get<K>();
     LocalTensor<K> base;
     LocalTensor<K> runningMax;
+    LocalTensor<uint8_t> signTempBuf;
+    if(this->input_dimensional==1){
+      signTempBuf = SignTemp.Get<uint8_t>();
+    }
+
     if (useCyclesBase){
       base = QueueBase.Get<K>();
     }
     if constexpr(USE_MAX_OFF){
       runningMax = runningMaxQueue.Get<K>();
     }
+
+    
+
+    bool useTorch=(this->input_dimensional==1);
+    bool isTrue=false;
+    if constexpr(std::is_same_v<T, half>&&false){
+      float maxValue=-60000;
+      float minValue=60000;
+      float smallestValue=60000;
+      for (int32_t m = 0; m < cycles; m++) {
+        float v = (float)xGm.GetValue(m);
+        if(v>maxValue) maxValue=v;
+        if(v<minValue) minValue=v;
+        if(v>0){
+          if(v<smallestValue)smallestValue=v;
+        }else{
+          if(-v<smallestValue)smallestValue=-v;
+        }
+      }
+      // printf("maxValue=%f, minValue=%f, smallestValue=%f\n", maxValue, minValue, smallestValue);
+      if(maxValue>1000) isTrue=true;
+    }
+    // if constexpr(false){
+    // if constexpr(std::is_same_v<T, float>){ //}
+    // if (this->input_dimensional==1){ //}
+    // if (this->dim==0){ //}
+    // if (!useCyclesBase){  // }
+    if (isTrue){  // }
+      int32_t maxLength = tileDataMaxNum/intervalPad;
+      baseCyclesStep=baseCyclesStep-baseCyclesStep%maxLength;
+      if (maxLength>baseCyclesStep){
+        baseCyclesStep = maxLength;
+      }
+      for (int32_t m = 0; m < 200000000; m++) {
+        for (int32_t n = 0; n < 200000000; n++) {
+          for (int32_t z = 0; z < loopCount; z++) {
+            for (int32_t i = 0; i < cycles; i += maxLength) {
+              if constexpr (toPrint)
+                  if (i>2) break;
+              int32_t length = cycles-i>maxLength?maxLength:cycles-i;
+              CopyIn(z, i, length);
+              if(useCyclesBase)
+                Compute<true>(z, i, length, temp1, base, runningMax);
+              else
+                Compute<false>(z, i, length, temp1, base, runningMax);
+              CopyOut(z, i, length);
+            }
+          }
+        }
+      }
+    }
+
+
+
+
 
     if (interval64<=tileDataMaxNum){
     int32_t maxLength = tileDataMaxNum/intervalPad;
@@ -110,7 +262,9 @@ public:
             if (i>2) break;
         int32_t length = cycles-i>maxLength?maxLength:cycles-i;
         CopyIn(z, i, length);
-        if(useCyclesBase)
+        if(useTorch)
+          ComputeTorch(z, i, length, temp1, base, runningMax, signTempBuf);
+        else if(useCyclesBase)
           Compute<true>(z, i, length, temp1, base, runningMax);
         else
           Compute<false>(z, i, length, temp1, base, runningMax);
@@ -426,6 +580,7 @@ private:
   TQue<QuePosition::VECIN, BUFFER_NUM> inQueueX;
   TQue<QuePosition::VECOUT, BUFFER_NUM> outQueueY;
   TBuf<QuePosition::VECCALC> QueueTemp;
+  TBuf<QuePosition::VECCALC> SignTemp;
   TBuf<QuePosition::VECCALC> QueueBase;
   TBuf<QuePosition::VECCALC> tmpX;
   TBuf<QuePosition::VECCALC> tmpY;
